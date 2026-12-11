@@ -1,0 +1,1 @@
+{"name":"quadro-barbearia","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"dev":"node scripts/dev.mjs","build":"node build.mjs","test":"node build.mjs && node tests/operacao.mjs"},"dependencies":{"@libsql/client":"0.18.0"}}

@@ -1,0 +1,57 @@
+import {DatabaseSync} from 'node:sqlite';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const {default:worker}=await import(pathToFileURL(path.resolve('dist/server/index.js')));
+const db=new DatabaseSync(':memory:');
+db.exec('PRAGMA foreign_keys=ON');
+for(const f of fs.readdirSync('drizzle').filter(x=>x.endsWith('.sql')).sort())db.exec(fs.readFileSync('drizzle/'+f,'utf8'));
+function prepare(q,v=[]){
+  const s=db.prepare(q);
+  return {bind:(...args)=>prepare(q,args),run:()=>({meta:s.run(...v)}),first:()=>s.get(...v)||null,all:()=>({results:s.all(...v)})};
+}
+const DB={prepare,batch(steps){db.exec('BEGIN');try{const r=steps.map(s=>{const rows=s.all().results;return {results:rows,meta:{changes:db.prepare('SELECT changes() AS n').get().n}}});db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}};
+const org='https://example.test';
+let cookie='';
+async function api(endpoint,payload,expected=200){
+  const r=await worker.fetch(new Request(org+'/api/'+endpoint,{method:payload?'POST':'GET',headers:{Origin:org,Cookie:cookie,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined}),{DB});
+  const body=await r.json();assert.equal(r.status,expected,endpoint+': '+JSON.stringify(body));if(r.headers.has('Set-Cookie'))cookie=r.headers.get('Set-Cookie').split(';')[0];return body;
+}
+const id=()=>crypto.randomUUID();
+db.prepare('INSERT INTO staff VALUES(?,?,?,?,?)').run('test@localhost','salt','none','admin','');
+const tok=id();db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(tok,'test@localhost',Date.now()+600000);
+await api('catalog',null,403);cookie='quadro_sid='+tok;
+await api('staff',{email:'local@example.test',password:'local-test-pass1234',role:'admin'});await api('logout',{});
+await api('login',{email:'local@example.test',password:'incorrect'},401);await api('login',{email:'local@example.test',password:'local-test-pass1234'});
+const data=await api('store'),product=data.items.find(r=>r.kind==='product'),cut=data.items.find(r=>r.kind==='cut');
+const barber=data.barbers[0],phone='11900000000';
+await api('catalog',{...product,stock:5,previousStock:0});await api('settings',{barber,phone:'5511900000000'});
+const original=await worker.fetch(new Request(org+'/api/photo?slot=hero'),{DB});assert.equal(original.status,302);
+const sample=Buffer.from([255,216,255,217]);
+await api('photo',{slot:'hero',image:'data:image/jpeg;base64,'+sample.toString('base64')});
+const uploaded=await worker.fetch(new Request(org+'/api/photo?slot=hero'),{DB});
+assert.equal(uploaded.headers.get('content-type'),'image/jpeg');assert.deepEqual(Buffer.from(await uploaded.arrayBuffer()),sample);
+await api('photo',{slot:'hero',image:null});await api('photo',{slot:'invalid',image:null},400);
+const updated={...cut,price:cut.price+150,description:'Nova descrição',published:0};
+await api('catalog',updated);assert.ok(!(await api('store')).items.some(r=>r.id===cut.id));
+await api('catalog',{...updated,published:1});assert.equal((await api('store')).items.find(r=>r.id===cut.id).price,updated.price);await api('catalog',cut);
+const o={id:id(),name:'Teste local',barber,phone,items:[{id:product.id,qty:2}]};await api('order',o);await api('order',o);
+assert.equal((await api('orders')).length,1);
+await api('orders',{id:o.id,action:'open'});
+const sale={id:id(),order:o.id,method:'Pix',items:[{name:product.name,qty:2},{name:cut.name,qty:1}]};
+await api('sale',sale,201);await api('sale',sale);await api('sale',{...sale,id:id()},409);
+assert.equal((await api('store')).items.find(x=>x.id===product.id).stock,3);
+assert.equal((await api('orders')).length,0);assert.equal((await api('overview')).sales[0].total,product.price*2+cut.price);
+await api('refund',{id:sale.id,reason:'Teste',restock:true});assert.equal((await api('store')).items.find(x=>x.id===product.id).stock,5);
+let date=new Date();date.setUTCDate(date.getUTCDate()+2);while(date.getUTCDay()<2)date.setUTCDate(date.getUTCDate()+1);
+const visit={name:'Cliente local',phone,barber,service:cut.name,day:date.toISOString().slice(0,10),hour:'11:00'};
+await api('book',visit,201);await api('book',{...visit,hour:'11:15'},409);
+assert.equal((await api('desk?day='+visit.day)).bookings.length,1);
+await api('cash',{action:'open',amount:10000});await api('cash',{action:'withdraw',id:id(),amount:500,reason:'Teste'});
+assert.equal((await api('cash')).withdrawals,500);
+await api('cash',{action:'close',amount:9500});await api('sale',{...sale,id:id(),order:null},409);
+await api('staff',{email:'barber@example.test',role:'barbeiro',barber:data.barbers[1],password:'local-test-password1234'});await api('login',{email:'barber@example.test',password:'local-test-password1234'});
+assert.equal((await api('desk?day='+visit.day)).bookings.length,0);assert.equal((await api('overview')).upcoming.length,0);
+await api('photo',{slot:'space1',image:null},403);await api('cash',null,403);await api('catalog',null,403);
+console.log('OK: login, permissões, catálogo, carrinho, PDV, estoque, estorno, relatório, agenda e caixa.');

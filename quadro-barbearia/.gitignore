@@ -1,0 +1,6 @@
+/dist/
+*.sqlite*
+
+.env*
+.vercel/
+node_modules/
